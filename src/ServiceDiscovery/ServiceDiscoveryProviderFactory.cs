@@ -1,0 +1,59 @@
+using Microsoft.Extensions.DependencyInjection;
+using Ocelot.Configuration;
+using Ocelot.Logging;
+using Ocelot.Responses;
+using Ocelot.Values;
+
+namespace Ocelot.ServiceDiscovery;
+
+public class ServiceDiscoveryProviderFactory : IServiceDiscoveryProviderFactory
+{
+    private readonly IServiceProvider _provider;
+    private readonly IEnumerable<ServiceDiscoveryFinderDelegate> _finderDelegates;
+    private readonly IOcelotLogger _logger;
+
+    public ServiceDiscoveryProviderFactory(IOcelotLoggerFactory factory, IServiceProvider provider)
+    {
+        _provider = provider;
+        _finderDelegates = provider.GetServices<ServiceDiscoveryFinderDelegate>();
+        _logger = factory.CreateLogger<ServiceDiscoveryProviderFactory>();
+    }
+
+    public Response<IServiceDiscoveryProvider> Get(ServiceProviderConfiguration serviceConfig, DownstreamRoute route)
+    {
+        if (route.UseServiceDiscovery)
+        {
+            _logger.LogInformation(() => $"The {nameof(DownstreamRoute.UseServiceDiscovery)} mode of the route '{route.Name()}' is enabled.");
+            return GetServiceDiscoveryProvider(serviceConfig, route);
+        }
+
+        var services = route.DownstreamAddresses
+            .Select(address => new Service(
+                route.ServiceName,
+                new ServiceHostAndPort(address.Host, address.Port, route.DownstreamScheme),
+                string.Empty,
+                string.Empty,
+                Enumerable.Empty<string>()))
+            .ToList();
+
+        return new OkResponse<IServiceDiscoveryProvider>(new ConfigurationServiceProvider(services));
+    }
+
+    private Response<IServiceDiscoveryProvider> GetServiceDiscoveryProvider(ServiceProviderConfiguration config, DownstreamRoute route)
+    {
+        _logger.LogInformation(() => $"Getting service discovery provider of {nameof(config.Type)} '{config.Type}'...");
+
+        foreach (var finder in _finderDelegates)
+        {
+            var discoveryProvider = finder.Invoke(_provider, config, route);
+            if (discoveryProvider?.Name?.Equals(config.Type, StringComparison.OrdinalIgnoreCase) == true)
+            {
+                return new OkResponse<IServiceDiscoveryProvider>(discoveryProvider);
+            }
+        }
+
+        var message = $"Unable to find service discovery provider for {nameof(config.Type)}: '{config.Type}'!";
+        _logger.LogWarning(message);
+        return new ErrorResponse<IServiceDiscoveryProvider>(new UnableToFindServiceDiscoveryProviderError(message));
+    }
+}

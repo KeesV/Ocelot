@@ -1,0 +1,161 @@
+name: Release
+on:
+  push:
+    branches:
+      - main
+      # - 'release/25.**'
+jobs:
+  # Matrix build job having 2 dimensions (os, .NET ver)
+  build:
+    strategy:
+      max-parallel: 3
+      matrix:
+        os: [ubuntu, macos, windows]
+        arch: [x64, arm64]
+        framework: [net10, net11]
+        include:
+          - os: ubuntu
+            arch: x64
+            runner: ubuntu-latest
+          - os: ubuntu
+            arch: arm64
+            runner: ubuntu-26.04-arm
+            rid: linux-arm64
+          - os: macos
+            arch: x64
+            runner: macos-26-intel
+          - os: macos
+            arch: arm64
+            runner: macos-latest
+            rid: osx-arm64
+          - os: windows
+            arch: x64
+            runner: windows-latest
+          - os: windows
+            arch: arm64
+            runner: windows-11-arm
+            rid: win-arm64
+    name: build (${{ matrix.os }}-${{ matrix.arch }}, ${{ matrix.framework }})
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+    - name: SH-scripts
+      id: scripts
+      run: |
+        chmod +x .github/steps/*.sh
+        ls -l .github/steps/*.sh
+        frm="${{ matrix.framework }}"
+        clean="${frm#net}"
+        echo "version=$clean" >> $GITHUB_OUTPUT
+    # - name: Check .NET ${{ steps.scripts.outputs.version }}
+    #   id: checkdotnet
+    #   run: ./.github/steps/check-dotnet.sh ${{ steps.scripts.outputs.version }}
+    - name: Setup .NET ${{ steps.scripts.outputs.version }}
+      # if: steps.checkdotnet.outputs.CHECKDOTNET_installed == 'false'
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: ${{ steps.scripts.outputs.version }}.x
+        cache: true
+        cache-dependency-path: |
+          acceptance/packages.lock.json
+          benchmark/packages.lock.json
+          manual/packages.lock.json
+          src/packages.lock.json
+          testing/packages.lock.json
+          unit/packages.lock.json
+    - name: .NET Info
+      run: dotnet --info
+    - name: Add DNS-records
+      run: ./.github/steps/${{ matrix.os }}.add-dns-records.sh  
+    - name: Install certificate
+      run: ./.github/steps/${{ matrix.os }}.install-certificate.sh
+    - name: Restore
+      run: dotnet restore --locked-mode ./Ocelot.slnx
+    - name: Build
+      run: dotnet build --no-restore ./Ocelot.slnx --framework ${{ matrix.framework }}.0
+    - name: Publish ${{ matrix.os }} ${{ matrix.arch }}
+      if: ${{ matrix.arch == 'arm64' }}
+      run: |
+        dotnet restore --force-evaluate --runtime ${{ matrix.rid }} ./src/Ocelot.csproj
+        dotnet publish ./src/Ocelot.csproj --no-restore --framework ${{ matrix.framework }}.0 --runtime ${{ matrix.rid }} --self-contained false --configuration Debug --output ./artifacts/${{ matrix.rid }}/${{ matrix.framework }}
+    - name: Unit Tests
+      run: dotnet test --no-restore --no-build --verbosity normal --framework ${{ matrix.framework }}.0 --project ./unit/Ocelot.UnitTests.csproj
+    - name: Acceptance Tests
+      run: dotnet test --no-restore --no-build --verbosity normal --framework ${{ matrix.framework }}.0 --project ./acceptance/Ocelot.Acceptance.csproj
+
+  release-cake:
+    needs: build
+    runs-on: ubuntu-22.04
+    environment: build.cake # TODO Rename to Release
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+    steps:
+      - name: Env Variables
+        env:
+          # CAKE_RELEASE_MYVAR: ${{ vars.CAKE_RELEASE_MYVAR }}
+          # TEMP_KEY: ${{ secrets.TEMP_KEY }} # leaked secret LoL
+          GITHUB_CONTEXT: ${{ toJson(github) }}
+        run: |
+          echo "github context >>>" # https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/accessing-contextual-information-about-workflow-runs#github-context
+          echo "$GITHUB_CONTEXT"
+          echo "<<<"
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: SH-scripts executable
+        run: |
+          chmod +x .github/steps/*.sh
+          ls -l .github/steps/*.sh
+      # - name: Check .NET 11
+      #   id: checkdotnet
+      #   run: ./.github/steps/check-dotnet.sh 11
+      - name: Setup .NET 10+11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+          cache: true
+          cache-dependency-path: |
+            acceptance/packages.lock.json
+            benchmark/packages.lock.json
+            manual/packages.lock.json
+            src/packages.lock.json
+            testing/packages.lock.json
+            unit/packages.lock.json
+      - name: Install Tools
+        run: dotnet tool restore
+      - name: Cake Build
+        uses: cake-build/cake-action@v3
+        with:
+          cake-version: tool-manifest
+          target: Release
+        env:
+          OCELOT_GITHUB_API_KEY: ${{ secrets.OCELOT_GITHUB_API_KEY }}
+          OCELOT_NUGET_API_KEY: ${{ secrets.OCELOT_NUGET_API_KEY_2026_11_17 }}
+          # COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
+      # - name: Coverage files
+      #   id: coverage
+      #   run: ./.github/steps/coverage.sh --folder ./artifacts/UnitTests/
+      # - name: Coveralls
+      #   if: steps.coverage.outputs.COVERAGE_file_exists == 'true'
+      #   uses: coverallsapp/github-action@v2
+      #   with:
+      #     file: ${{ steps.coverage.outputs.COVERAGE_file }}
+      #     compare-ref: main
+      #   continue-on-error: true
+      # - name: Codecov
+      #   if: steps.coverage.outputs.COVERAGE_file_exists == 'true'
+      #   uses: codecov/codecov-action@v7
+      #   with:
+      #     token: ${{ secrets.CODECOV_TOKEN }}
+      #     files: ${{ steps.coverage.outputs.COVERAGE_file }}
+      #     flags: unit
+      #   continue-on-error: true
